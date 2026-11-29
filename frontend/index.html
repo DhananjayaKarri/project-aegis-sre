@@ -540,6 +540,7 @@
         status === 'COMPLETED' ? 'bg-emerald-500/20 text-emerald-300' :
         status === 'STARTED' ? 'bg-amber-500/20 text-amber-300 animate-pulse' :
         status === 'WAITING_APPROVAL' ? 'bg-purple-500/20 text-purple-300' :
+        (status === 'ROLLED_BACK' || status === 'FAILED') ? 'bg-rose-500/20 text-rose-300' :
         'bg-slate-800 text-slate-400'
       );
     }
@@ -608,7 +609,11 @@
         if (latest.postmortem_markdown) {
           document.getElementById('rca-viewer').innerText = latest.postmortem_markdown;
         }
-        if (st.watcher?.awaiting_approval) {
+        if (latest.canary_ok === false) {
+          setNodeStatus('SRE_Commander', 'ROLLED_BACK');
+          setNodeStatus('GuardrailVerifier', 'ROLLED_BACK');
+          document.getElementById('incident-badge').className = 'text-[11px] font-mono px-2.5 py-0.5 rounded-full bg-rose-500/20 text-rose-300';
+        } else if (st.watcher?.awaiting_approval) {
           document.getElementById('btn-approve').classList.remove('hidden');
           setNodeStatus('SRE_Commander', 'WAITING_APPROVAL');
           setNodeStatus('GuardrailVerifier', 'WAITING_APPROVAL');
@@ -650,7 +655,8 @@
           setNodeTokens(d.child_agent, d.total_tokens);
           if (d.cost_and_roi) updateIncidentCost(d.cost_and_roi);
           if (d.session_cost) updateSessionCost(d.session_cost);
-          appendFeed(`${d.parent_agent} -> ${d.child_agent} [${d.status}]`, d.summary, 'text-sky-300');
+          const feedColor = (d.status === 'FAILED' || d.status === 'ROLLED_BACK') ? 'text-rose-400' : 'text-sky-300';
+          appendFeed(`${d.parent_agent} -> ${d.child_agent} [${d.status}]`, d.summary, feedColor);
           if (d.state_payload?.patch_diff) document.getElementById('diff-viewer').innerText = d.state_payload.patch_diff;
           if (d.state_payload?.postmortem_markdown) document.getElementById('rca-viewer').innerText = d.state_payload.postmortem_markdown;
           if (d.status === 'WAITING_APPROVAL') document.getElementById('btn-approve').classList.remove('hidden');
@@ -658,7 +664,8 @@
         if (msg.type === 'agent_message') {
           if (msg.data.cost_and_roi) updateIncidentCost(msg.data.cost_and_roi);
           if (msg.data.session_cost) updateSessionCost(msg.data.session_cost);
-          appendFeed(`Agent Output (${msg.data.author})`, msg.data.text, 'text-emerald-300');
+          const msgColor = msg.data.canary_ok === false ? 'text-rose-400' : 'text-emerald-300';
+          appendFeed(`Agent Output (${msg.data.author})`, msg.data.text, msgColor);
         }
         if (msg.type === 'approval_required') {
           setNodeStatus('SRE_Commander', 'WAITING_APPROVAL');
@@ -670,6 +677,17 @@
           if (msg.data.state?.patch_diff) document.getElementById('diff-viewer').innerText = msg.data.state.patch_diff;
           if (msg.data.state?.postmortem_markdown) document.getElementById('rca-viewer').innerText = msg.data.state.postmortem_markdown;
           appendFeed('HUMAN APPROVAL GATE', msg.data.message, 'text-amber-400');
+        }
+        if (msg.type === 'incident_rollback') {
+          setNodeStatus('SRE_Commander', 'ROLLED_BACK');
+          setNodeStatus('GuardrailVerifier', 'ROLLED_BACK');
+          document.getElementById('incident-badge').className = 'text-[11px] font-mono px-2.5 py-0.5 rounded-full bg-rose-500/20 text-rose-300';
+          document.getElementById('btn-approve').classList.add('hidden');
+          if (msg.data.cost_and_roi) updateIncidentCost(msg.data.cost_and_roi);
+          if (msg.data.session_cost) updateSessionCost(msg.data.session_cost);
+          if (msg.data.state?.patch_diff) document.getElementById('diff-viewer').innerText = msg.data.state.patch_diff;
+          if (msg.data.state?.postmortem_markdown) document.getElementById('rca-viewer').innerText = msg.data.state.postmortem_markdown;
+          appendFeed('CANARY AUTO-ROLLBACK', msg.data.message || 'Canary health check failed; patch rolled back.', 'text-rose-400');
         }
         if (msg.type === 'incident_resolved') {
           setNodeStatus('SRE_Commander', 'COMPLETED');

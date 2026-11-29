@@ -82,6 +82,14 @@ def _get_latest_backup_path() -> Optional[str]:
     return backups[-1] if backups else None
 
 
+def _get_fail_verdict() -> GuardrailVerdict:
+    """Resolves a failure/blocked GuardrailVerdict enum member safely."""
+    for name in ("FAIL", "FAILED", "BLOCKED", "REJECTED", "ROLLBACK"):
+        if hasattr(GuardrailVerdict, name):
+            return getattr(GuardrailVerdict, name)
+    return GuardrailVerdict.HELD_FOR_APPROVAL
+
+
 class AutonomousIncidentWatcher:
     """
     Monitors NexusPay's Four Golden Signals across 5 isolated failure classes,
@@ -97,6 +105,7 @@ class AutonomousIncidentWatcher:
         self._active_fault_signature: Optional[str] = None
         self._awaiting_approval: bool = False
         self._resolved_hashes: set[str] = set()
+        self._halted_hashes: set[str] = set()
         self._latest_state: Dict[str, Any] = {}
         self._incident_start_mono: Optional[float] = None
         self._cost_roi: IncidentCostAndROI = IncidentCostAndROI()
@@ -187,7 +196,8 @@ class AutonomousIncidentWatcher:
             },
         }
 
-    def _commit_incident_to_session(self) -> None:
+    def _commit_incident_to_session(self, resolved: bool = True) -> None:
+        """Commits real token/USD spend to session totals; increments fixes ONLY if resolved."""
         if self._incident_committed_to_session:
             return
         self._recompute_totals()
@@ -198,7 +208,8 @@ class AutonomousIncidentWatcher:
             self._session_committed_cost_usd + self._cost_roi.estimated_cost_usd,
             6,
         )
-        self._session_incidents_fixed += 1
+        if resolved:
+            self._session_incidents_fixed += 1
         self._incident_committed_to_session = True
 
     def _record_agent_tokens(
@@ -288,6 +299,7 @@ class AutonomousIncidentWatcher:
             return {"status": "busy", "detail": f"Incident {self._active_incident_hash} is currently running."}
         self._awaiting_approval = False
         self._resolved_hashes.clear()
+        self._halted_hashes.clear()
         self._latest_state.clear()
         self._active_scenario_id = scenario_id
         event_bus.clear_history()
@@ -347,7 +359,7 @@ class AutonomousIncidentWatcher:
                         scenario_hint=self._active_scenario_id,
                     )
                     inc_hash = "sha256:" + hashlib.sha256(fault_sig.encode()).hexdigest()[:16]
-                    if inc_hash not in self._resolved_hashes:
+                    if inc_hash not in self._resolved_hashes and inc_hash not in self._halted_hashes:
                         self._active_incident_hash = inc_hash
                         self._active_fault_signature = fault_sig
                         asyncio.create_task(self.trigger_remediation(inc_hash, fault_sig))
@@ -599,6 +611,8 @@ class AutonomousIncidentWatcher:
                 await asyncio.sleep(0.5)
 
         if not passed:
+            if os.path.exists(CANDIDATE_FILE):
+                os.remove(CANDIDATE_FILE)
             return None
 
         arch_usage = self._cost_roi.per_agent_tokens.get("RootCauseArchitect")
@@ -696,8 +710,12 @@ class AutonomousIncidentWatcher:
         incident_hash: str,
         fault_signature: str,
         pattern_info: Dict[str, Any],
-    ) -> Dict[str, Any]:
-        """Zero-LLM-token remediation ($0.0000) for EXACT_REUSE verified patterns."""
+    ) -> Optional[Dict[str, Any]]:
+        """
+        Zero-LLM-token remediation ($0.0000) for EXACT_REUSE verified patterns.
+        If the cached pattern fails staging or the 4-invariant sandbox gate (e.g. code drift),
+        returns None so trigger_remediation() automatically falls back to live ADK synthesis.
+        """
         pattern = pattern_info["pattern"]
         patched_code = pattern["patched_code"]
         sim_pct = pattern_info["similarity_pct"]
@@ -750,7 +768,24 @@ class AutonomousIncidentWatcher:
             )
         await asyncio.sleep(0.15)
 
-        patch_diff, bak_path = stage_shadow_patch_direct(patched_code, incident_hash)
+        try:
+            patch_diff, bak_path = stage_shadow_patch_direct(patched_code, incident_hash)
+        except Exception as exc:
+            await event_bus.publish(
+                "agent_message",
+                {
+                    "author": "PatternMemory [EXACT_REUSE FALLBACK]",
+                    "text": (
+                        f"Cached pattern staging failed ({exc}). "
+                        "Automatically falling back to live ADK synthesis."
+                    ),
+                    "canary_ok": False,
+                    "cost_and_roi": self._cost_roi.model_dump(),
+                    "session_cost": self._get_session_cost_payload(),
+                },
+            )
+            return None
+
         emit_handoff_event(
             AgentHandoffEvent(
                 event_id=uuid.uuid4().hex[:8],
@@ -772,10 +807,46 @@ class AutonomousIncidentWatcher:
         )
         await asyncio.sleep(0.15)
 
-        verify_msg, _, awaiting = verify_and_promote_patch_direct(
+        verify_msg, passed, awaiting = verify_and_promote_patch_direct(
             operational_mode=self.operational_mode.value,
             human_approved=False,
         )
+        if not passed:
+            if os.path.exists(CANDIDATE_FILE):
+                os.remove(CANDIDATE_FILE)
+            emit_handoff_event(
+                AgentHandoffEvent(
+                    event_id=uuid.uuid4().hex[:8],
+                    incident_hash=incident_hash,
+                    parent_agent="SRE_Commander",
+                    child_agent="GuardrailVerifier",
+                    stage="GuardrailVerifier",
+                    status="FAILED",
+                    summary=f"{verify_msg} Falling back to live ADK synthesis.",
+                    agent_tier=AgentTier.LITE,
+                    model_used="pattern-memory-exact-reuse",
+                    tokens_in=0,
+                    tokens_out=0,
+                    total_tokens=0,
+                    guardrail_verdict=_get_fail_verdict(),
+                    state_payload={"verification_status": verify_msg},
+                )
+            )
+            await event_bus.publish(
+                "agent_message",
+                {
+                    "author": "PatternMemory [EXACT_REUSE FALLBACK]",
+                    "text": (
+                        f"Cached pattern failed 4-invariant sandbox verification ({verify_msg}). "
+                        "Discarding stale candidate and falling back to live ADK synthesis."
+                    ),
+                    "canary_ok": False,
+                    "cost_and_roi": self._cost_roi.model_dump(),
+                    "session_cost": self._get_session_cost_payload(),
+                },
+            )
+            return None
+
         emit_handoff_event(
             AgentHandoffEvent(
                 event_id=uuid.uuid4().hex[:8],
@@ -909,9 +980,15 @@ class AutonomousIncidentWatcher:
         )
         await asyncio.sleep(0.15)
 
-        verify_msg, _, awaiting = verify_and_promote_patch_direct(
+        verify_msg, passed, awaiting = verify_and_promote_patch_direct(
             operational_mode=self.operational_mode.value,
             human_approved=False,
+        )
+        verifier_status = "WAITING_APPROVAL" if awaiting else ("COMPLETED" if passed else "FAILED")
+        verifier_verdict = (
+            GuardrailVerdict.HELD_FOR_APPROVAL
+            if awaiting
+            else (GuardrailVerdict.PASS if passed else _get_fail_verdict())
         )
         emit_handoff_event(
             AgentHandoffEvent(
@@ -920,14 +997,14 @@ class AutonomousIncidentWatcher:
                 parent_agent="SRE_Commander",
                 child_agent="GuardrailVerifier",
                 stage="GuardrailVerifier",
-                status="WAITING_APPROVAL" if awaiting else "COMPLETED",
+                status=verifier_status,
                 summary=verify_msg,
                 agent_tier=AgentTier.LITE,
                 model_used="deterministic-failover",
                 tokens_in=0,
                 tokens_out=0,
                 total_tokens=0,
-                guardrail_verdict=GuardrailVerdict.HELD_FOR_APPROVAL if awaiting else GuardrailVerdict.PASS,
+                guardrail_verdict=verifier_verdict,
                 state_payload={"verification_status": verify_msg, "patch_diff": patch_diff},
             )
         )
@@ -1111,34 +1188,64 @@ class AutonomousIncidentWatcher:
                     fault_signature=sig,
                 )
                 self._latest_state["canary_status"] = canary_msg
+                self._latest_state["canary_ok"] = canary_ok
                 self._awaiting_approval = False
-                self._resolved_hashes.add(incident_hash)
-                self._commit_incident_to_session()
-                await event_bus.publish(
-                    "agent_message",
-                    {
-                        "author": "CanaryWatchdog",
-                        "text": canary_msg,
-                        "canary_ok": canary_ok,
-                        "session_cost": self._get_session_cost_payload(),
-                    },
-                )
-                await event_bus.publish(
-                    "incident_resolved",
-                    {
-                        "incident_hash": incident_hash,
-                        "state": self._latest_state,
-                        "cost_and_roi": self._cost_roi.model_dump(),
-                        "session_cost": self._get_session_cost_payload(),
-                    },
-                )
+
+                if canary_ok:
+                    self._resolved_hashes.add(incident_hash)
+                    self._commit_incident_to_session(resolved=True)
+                    session_cost = self._get_session_cost_payload()
+                    await event_bus.publish(
+                        "agent_message",
+                        {
+                            "author": "CanaryWatchdog",
+                            "text": canary_msg,
+                            "canary_ok": True,
+                            "session_cost": session_cost,
+                        },
+                    )
+                    await event_bus.publish(
+                        "incident_resolved",
+                        {
+                            "incident_hash": incident_hash,
+                            "state": self._latest_state,
+                            "cost_and_roi": self._cost_roi.model_dump(),
+                            "session_cost": session_cost,
+                        },
+                    )
+                else:
+                    # Canary failed & rolled back: lock hash to stop poll-loop thrashing,
+                    # commit token cost spent, do NOT increment incidents_fixed or emit incident_resolved.
+                    self._halted_hashes.add(incident_hash)
+                    self._commit_incident_to_session(resolved=False)
+                    session_cost = self._get_session_cost_payload()
+                    await event_bus.publish(
+                        "agent_message",
+                        {
+                            "author": "CanaryWatchdog [ROLLBACK]",
+                            "text": canary_msg,
+                            "canary_ok": False,
+                            "session_cost": session_cost,
+                        },
+                    )
+                    await event_bus.publish(
+                        "incident_rollback",
+                        {
+                            "incident_hash": incident_hash,
+                            "message": canary_msg,
+                            "state": self._latest_state,
+                            "cost_and_roi": self._cost_roi.model_dump(),
+                            "session_cost": session_cost,
+                        },
+                    )
         except Exception as exc:
             tb = traceback.format_exc()
             print(f"[AEGIS ERROR] Unexpected failure:\n{tb}")
-            self._resolved_hashes.add(incident_hash)
+            self._halted_hashes.add(incident_hash)
+            self._commit_incident_to_session(resolved=False)
             await event_bus.publish(
                 "agent_message",
-                {"author": "SystemError", "text": f"Remediation halted: {exc}"},
+                {"author": "SystemError", "text": f"Remediation halted: {exc}", "canary_ok": False},
             )
         finally:
             self._active_incident_hash = None
@@ -1153,10 +1260,57 @@ class AutonomousIncidentWatcher:
             fault_signature=sig,
         )
         self._latest_state["canary_status"] = canary_msg
+        self._latest_state["canary_ok"] = canary_ok
         inc_hash = self._latest_state.get("incident_hash", "manual")
         self._awaiting_approval = False
-        self._resolved_hashes.add(inc_hash)
-        self._commit_incident_to_session()
+
+        if canary_ok:
+            self._resolved_hashes.add(inc_hash)
+            self._commit_incident_to_session(resolved=True)
+            session_cost = self._get_session_cost_payload()
+
+            emit_handoff_event(
+                AgentHandoffEvent(
+                    event_id=uuid.uuid4().hex[:8],
+                    incident_hash=inc_hash,
+                    parent_agent="SRE_Commander",
+                    child_agent="GuardrailVerifier",
+                    stage="GuardrailVerifier",
+                    status="COMPLETED",
+                    summary=f"{msg} | {canary_msg}",
+                    agent_tier=AgentTier.LITE,
+                    guardrail_verdict=GuardrailVerdict.PASS,
+                    state_payload={"verification_status": msg, "canary_status": canary_msg},
+                )
+            )
+            await event_bus.publish(
+                "agent_message",
+                {
+                    "author": "HumanSRE",
+                    "text": f"{msg} | {canary_msg}",
+                    "canary_ok": True,
+                    "session_cost": session_cost,
+                },
+            )
+            await event_bus.publish(
+                "incident_resolved",
+                {
+                    "incident_hash": inc_hash,
+                    "state": self._latest_state,
+                    "cost_and_roi": self._cost_roi.model_dump(),
+                    "session_cost": session_cost,
+                },
+            )
+            return {
+                "status": "promoted",
+                "detail": msg,
+                "canary_status": canary_msg,
+                "cost_and_roi": self._cost_roi.model_dump(),
+                "session_cost": session_cost,
+            }
+
+        self._halted_hashes.add(inc_hash)
+        self._commit_incident_to_session(resolved=False)
         session_cost = self._get_session_cost_payload()
 
         emit_handoff_event(
@@ -1166,33 +1320,34 @@ class AutonomousIncidentWatcher:
                 parent_agent="SRE_Commander",
                 child_agent="GuardrailVerifier",
                 stage="GuardrailVerifier",
-                status="COMPLETED",
+                status="ROLLED_BACK",
                 summary=f"{msg} | {canary_msg}",
                 agent_tier=AgentTier.LITE,
-                guardrail_verdict=GuardrailVerdict.PASS,
-                state_payload={"verification_status": msg, "canary_status": canary_msg},
+                guardrail_verdict=_get_fail_verdict(),
+                state_payload={"verification_status": canary_msg, "canary_status": canary_msg},
             )
         )
         await event_bus.publish(
             "agent_message",
             {
-                "author": "HumanSRE",
+                "author": "CanaryWatchdog [ROLLBACK]",
                 "text": f"{msg} | {canary_msg}",
-                "canary_ok": canary_ok,
+                "canary_ok": False,
                 "session_cost": session_cost,
             },
         )
         await event_bus.publish(
-            "incident_resolved",
+            "incident_rollback",
             {
                 "incident_hash": inc_hash,
+                "message": canary_msg,
                 "state": self._latest_state,
                 "cost_and_roi": self._cost_roi.model_dump(),
                 "session_cost": session_cost,
             },
         )
         return {
-            "status": "promoted",
+            "status": "rolled_back",
             "detail": msg,
             "canary_status": canary_msg,
             "cost_and_roi": self._cost_roi.model_dump(),
@@ -1206,6 +1361,7 @@ class AutonomousIncidentWatcher:
         self._active_fault_signature = None
         self._awaiting_approval = False
         self._resolved_hashes.clear()
+        self._halted_hashes.clear()
         self._latest_state.clear()
         self._cost_roi = IncidentCostAndROI()
         self._incident_committed_to_session = True
