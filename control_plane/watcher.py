@@ -724,11 +724,13 @@ class AutonomousIncidentWatcher:
         await event_bus.publish(
             "agent_message",
             {
-                "author": "PatternMemory [EXACT_REUSE · 0 tok · $0.0000]",
+                "author": "PatternMemory [EXACT_REUSE · VERIFYING]",
                 "text": (
-                    f"Exact pattern hit ({pattern['fault_signature']}, {sim_pct}% match, "
-                    f"pass_count={pattern.get('pass_count', 1)}). Bypassing LLM synthesis "
-                    f"(~{saved_tok} tokens saved, $0.0000 cost) and enforcing 4-invariant sandbox gate."
+                    f"Exact pattern hit ({pattern['fault_signature']}, "
+                    f"{sim_pct}% match, "
+                    f"pass_count={pattern.get('pass_count', 1)}). "
+                    f"Verifying cached patch against 4 sandbox invariants. "
+                    f"Potential savings: ~{saved_tok} tokens."
                 ),
                 "cost_and_roi": self._cost_roi.model_dump(),
                 "session_cost": self._get_session_cost_payload(),
@@ -776,8 +778,8 @@ class AutonomousIncidentWatcher:
                 {
                     "author": "PatternMemory [EXACT_REUSE FALLBACK]",
                     "text": (
-                        f"Cached pattern staging failed ({exc}). "
-                        "Automatically falling back to live ADK synthesis."
+                        f"Cached patch staging failed ({exc}). "
+                        "Falling back to live ADK synthesis."
                     ),
                     "canary_ok": False,
                     "cost_and_roi": self._cost_roi.model_dump(),
@@ -1084,6 +1086,11 @@ class AutonomousIncidentWatcher:
             "similarity_pct": pattern_info["similarity_pct"],
             "matched_signature": pattern_info["matched_signature"],
             "estimated_tokens_saved": pattern_info["estimated_tokens_saved"],
+            "reuse_status": (
+                "VERIFYING"
+                if pattern_info["match_mode"] == "EXACT_REUSE"
+                else None
+            ),
         }
 
         await event_bus.publish(
@@ -1119,6 +1126,31 @@ class AutonomousIncidentWatcher:
                 and pattern_info.get("pattern")
             ):
                 extracted = await self._run_delta_scaffold_path(incident_hash, sig, current_src, pattern_info)
+            if pattern_info["match_mode"] == "EXACT_REUSE":
+                reuse_status = (
+                    "VERIFIED"
+                    if extracted is not None
+                    else "FALLBACK"
+                )
+
+                self._latest_state["pattern_memory"] = {
+                    **self._latest_state["pattern_memory"],
+                    "reuse_status": reuse_status,
+                }
+
+                await event_bus.publish(
+                    "agent_message",
+                    {
+                        "author": "PatternMemory",
+                        "incident_hash": incident_hash,
+                        "text": (
+                            "Cached patch passed sandbox verification."
+                            if reuse_status == "VERIFIED"
+                            else "Cached patch not reused. Continuing with ADK."
+                        ),
+                        "pattern_memory": self._latest_state["pattern_memory"],
+                    },
+                ) 
 
             if extracted is None:
                 candidate_models = LITE_MODEL_CHAIN[:MAX_FAILOVER_MODELS]

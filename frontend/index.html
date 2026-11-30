@@ -264,8 +264,8 @@
             <div class="group inline-flex items-center">
               <span id="pattern-badge" tabindex="0" class="cursor-help inline-flex items-center gap-1.5 text-[11px] font-mono px-2.5 py-0.5 rounded-full bg-slate-800 text-slate-400 border border-slate-700/60">
                 <span id="pattern-badge-label">PATTERN: IDLE</span>
-                <span class="text-[10px] opacity-80" aria-hidden="true">&#9432;</span>
               </span>
+               <span class="ml-2 text-[14px] opacity-80" aria-hidden="true"> &#9432;</span>
               <div id="pattern-tooltip" role="tooltip" class="pointer-events-none opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 transition-opacity duration-150 absolute bottom-full left-0 right-0 mx-auto mb-2 w-fit max-w-[290px] px-3 py-2 rounded-lg bg-slate-900/95 border border-slate-700/90 shadow-xl shadow-black/70 backdrop-blur text-[11px] leading-snug text-left z-50">
                 <div id="pattern-tooltip-line1" class="font-semibold text-slate-100">3-Tier Pattern Memory</div>
                 <div id="pattern-tooltip-line2" class="text-slate-300 mt-0.5">Cold AI &rarr; 60/40 Delta &rarr; $0.0000 Exact Reuse.</div>
@@ -470,14 +470,58 @@
       const pct = pm.similarity_pct ?? 0;
 
       if (mode === 'EXACT_REUSE') {
-        label.innerText = `EXACT_REUSE (${pct}% · $0.0000)`;
-        badge.className = `${baseClass} bg-emerald-500/20 text-emerald-300 border-emerald-500/40`;
+    const reuseStatus = pm.reuse_status ?? 'VERIFYING';
+
+    const cost = reuseStatus === 'VERIFIED'
+        ? ' · $0.0000'
+        : '';
+
+    label.innerText =
+        `EXACT_REUSE (${pct}%${cost}) · ${reuseStatus}`;
+
+    if (reuseStatus === 'VERIFIED') {
+        badge.className =
+            `${baseClass} bg-emerald-500/20 text-emerald-300 border-emerald-500/40`;
+
         if (line1) {
-          line1.className = 'font-semibold text-emerald-300';
-          line1.innerText = `Exact Reuse (${pct}% match · 0 tok)`;
+            line1.className = 'font-semibold text-emerald-300';
+            line1.innerText = `Exact Reuse (${pct}% match · 0 tok)`;
         }
-        if (line2) line2.innerText = 'Cached fix applied behind 4-invariant sandbox gate.';
-      } else if (mode === 'DELTA_SCAFFOLD') {
+
+        if (line2) {
+            line2.innerText =
+                'Cached patch passed the 4-invariant sandbox gate. 0 LLM tokens used ($0.0000).';
+        }
+
+    } else if (reuseStatus === 'FALLBACK') {
+        badge.className =
+            `${baseClass} bg-amber-500/20 text-amber-300 border-amber-500/40`;
+
+        if (line1) {
+            line1.className = 'font-semibold text-amber-300';
+            line1.innerText = `Exact match (${pct}%) — Fallback`;
+        }
+
+        if (line2) {
+            line2.innerText =
+                'Cached patch could not be reused. Full ADK pipeline triggered.';
+        }
+
+    } else {
+        badge.className =
+            `${baseClass} bg-slate-800 text-slate-300 border-slate-700/60`;
+
+        if (line1) {
+            line1.className = 'font-semibold text-slate-300';
+            line1.innerText = `Exact match (${pct}%) — Verifying`;
+        }
+
+        if (line2) {
+            line2.innerText =
+                'Cached patch found. Awaiting sandbox verification.';
+        }
+      }
+  } else if (mode === 'DELTA_SCAFFOLD') {
         label.innerText = `60/40 DELTA (${pct}%)`;
         badge.className = `${baseClass} bg-amber-500/20 text-amber-300 border-amber-500/40`;
         if (line1) {
@@ -623,6 +667,17 @@
       const evtSource = new EventSource('/api/events/stream');
       evtSource.onmessage = (e) => {
         const msg = JSON.parse(e.data);
+        if (msg.type === 'agent_message' && msg.data.pattern_memory) {
+            updatePatternBadge(msg.data.pattern_memory);
+        }
+
+        if (
+            ['approval_required', 'incident_resolved', 'incident_rollback']
+                .includes(msg.type)
+            && msg.data.state?.pattern_memory
+        ) {
+            updatePatternBadge(msg.data.state.pattern_memory);
+        }
         if (msg.type === 'metrics_tick') updateKPIs(msg.data);
         if (msg.type === 'demo_reset') {
           resetAdminUI(msg.data.message || 'Demo reset to baseline. Ready for next run.');
